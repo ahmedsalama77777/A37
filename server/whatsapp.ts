@@ -466,59 +466,65 @@ export class SadoukiyaBotManager {
           const normalizedSender = normalizeEgyptPhone(senderJid);
           const localPhone = formatLocalEgyptPhone(normalizedSender) || normalizedSender || remoteJid;
 
-          try {
-            let mediaPayload:
-              | { type: 'image' | 'audio'; mimeType: string; data: string }
-              | undefined;
+          // Process each message independently so slow media never blocks quick text chats
+          void (async () => {
+            try {
+              // Show "typing..." immediately while preparing response
+              void sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
 
-            if (imageMsg || audioMsg) {
-              const buffer = (await downloadMediaMessage(
-                msg,
-                'buffer',
-                {},
-                { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
-              )) as Buffer;
+              let mediaPayload:
+                | { type: 'image' | 'audio'; mimeType: string; data: string }
+                | undefined;
 
-              const MAX_BYTES = 8 * 1024 * 1024;
-              if (buffer && buffer.length > 0 && buffer.length <= MAX_BYTES) {
-                mediaPayload = {
-                  type: imageMsg ? 'image' : 'audio',
-                  mimeType: (imageMsg?.mimetype || audioMsg?.mimetype || (imageMsg ? 'image/jpeg' : 'audio/ogg'))
-                    .split(';')[0]
-                    .trim(),
-                  data: buffer.toString('base64'),
-                };
-              } else if (buffer && buffer.length > MAX_BYTES) {
-                await sock.sendMessage(
-                  remoteJid,
-                  { text: 'حجم الملف كبير شوية، ابعت صورة أو فويس أقل من 8 ميجا.' },
-                  { quoted: msg }
-                );
-                continue;
+              if (imageMsg || audioMsg) {
+                const buffer = (await downloadMediaMessage(
+                  msg,
+                  'buffer',
+                  {},
+                  { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
+                )) as Buffer;
+
+                const MAX_BYTES = 8 * 1024 * 1024;
+                if (buffer && buffer.length > 0 && buffer.length <= MAX_BYTES) {
+                  mediaPayload = {
+                    type: imageMsg ? 'image' : 'audio',
+                    mimeType: (imageMsg?.mimetype || audioMsg?.mimetype || (imageMsg ? 'image/jpeg' : 'audio/ogg'))
+                      .split(';')[0]
+                      .trim(),
+                    data: buffer.toString('base64'),
+                  };
+                } else if (buffer && buffer.length > MAX_BYTES) {
+                  await sock.sendMessage(
+                    remoteJid,
+                    { text: 'حجم الملف كبير شوية، ابعت صورة أو فويس أقل من 8 ميجا.' },
+                    { quoted: msg }
+                  );
+                  return;
+                }
               }
-            }
 
-            const response = await this.handleIncomingText({
-              chatKey: remoteJid,
-              senderLabel: localPhone,
-              role,
-              text,
-              media: mediaPayload,
-            });
+              const response = await this.handleIncomingText({
+                chatKey: remoteJid,
+                senderLabel: localPhone,
+                role,
+                text,
+                media: mediaPayload,
+              });
 
-            if (response) {
-              await sock.sendMessage(remoteJid, { text: response }, { quoted: msg });
+              if (response) {
+                await sock.sendMessage(remoteJid, { text: response }, { quoted: msg });
+              }
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              this.addLog({
+                type: 'error',
+                role,
+                sender: localPhone,
+                summary: `خطأ أثناء الرد على ${localPhone}: ${errMsg}`,
+                status: 'error',
+              });
             }
-          } catch (err) {
-            const errMsg = err instanceof Error ? err.message : String(err);
-            this.addLog({
-              type: 'error',
-              role,
-              sender: localPhone,
-              summary: `خطأ أثناء الرد على ${localPhone}: ${errMsg}`,
-              status: 'error',
-            });
-          }
+          })();
         }
       });
     } catch (err) {

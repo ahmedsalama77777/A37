@@ -2,9 +2,11 @@ import { GoogleGenAI } from '@google/genai';
 import type { BotConfig, BotRole } from '../src/bot/types';
 import { buildSystemInstruction, trimConversationHistory } from '../src/bot/logic';
 
-const MODEL_ID = 'gemini-helium';
+const MODEL_ID = 'gemini-3.5-flash-lite';
 const MAX_CHATS_IN_RAM = 40; // Lean memory ceiling for 512MB SnapDeploy instances
 const MAX_TURNS_PER_CHAT = 8;
+const TEXT_TIMEOUT_MS = 18000;
+const MEDIA_TIMEOUT_MS = 35000;
 
 interface ChatTurn {
   role: 'user' | 'model';
@@ -16,14 +18,21 @@ export class GeminiBotService {
   private lastLatencyMs: number | null = null;
   private totalReplies = 0;
   private lastError: string | null = null;
+  private cachedClient: GoogleGenAI | null = null;
+  private cachedApiKey: string | null = null;
 
   private getClient(): GoogleGenAI | null {
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) return null;
-    return new GoogleGenAI({
+    if (this.cachedClient && this.cachedApiKey === apiKey) {
+      return this.cachedClient;
+    }
+    this.cachedApiKey = apiKey;
+    this.cachedClient = new GoogleGenAI({
       apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
+    return this.cachedClient;
   }
 
   public isConfigured(): boolean {
@@ -145,19 +154,32 @@ export class GeminiBotService {
 
     const start = Date.now();
     let lastErr: unknown = null;
+    const timeoutMs = params.media ? MEDIA_TIMEOUT_MS : TEXT_TIMEOUT_MS;
 
-    // Retry up to 2 times with short backoff for transient hiccups
+    // Retry up to 2 times with short backoff for transient hiccups only
     for (let attempt = 0; attempt < 2; attempt++) {
+      let timer: NodeJS.Timeout | undefined;
       try {
-        const interaction = await client.interactions.create({
-          model: MODEL_ID,
-          input: inputBlocks,
-          system_instruction: systemInstruction,
-          generation_config: {
-            thinking_level: 'minimal',
-          },
-          store: false,
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`TIMEOUT: تجاوز الرد مهلة ${Math.round(timeoutMs / 1000)} ثانية`));
+          }, timeoutMs);
         });
+
+        const interaction = await Promise.race([
+          client.interactions.create({
+            model: MODEL_ID,
+            input: inputBlocks,
+            system_instruction: systemInstruction,
+            generation_config: {
+              thinking_level: 'minimal',
+            },
+            store: false,
+          }),
+          timeoutPromise,
+        ]);
+
+        if (timer) clearTimeout(timer);
 
         const text = (interaction.output_text ?? '').trim();
         if (!text) {
@@ -176,9 +198,15 @@ export class GeminiBotService {
 
         return { reply: text, latencyMs };
       } catch (err) {
+        if (timer) clearTimeout(timer);
         lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Do not wait/retry on auth, quota, invalid argument, or timeout errors
+        if (/API_KEY_INVALID|401|403|400|429|PERMISSION_DENIED|RESOURCE_EXHAUSTED|TIMEOUT/i.test(msg)) {
+          break;
+        }
         if (attempt === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 450));
+          await new Promise((resolve) => setTimeout(resolve, 300));
         }
       }
     }
@@ -189,6 +217,8 @@ export class GeminiBotService {
       friendly = 'مفتاح GEMINI_API_KEY غير صالح أو مرفوض. تحقّق منه في إعدادات البيئة (Secrets / SnapDeploy).';
     } else if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
       friendly = 'تم تجاوز حد الطلبات المؤقت لمفتاح Gemini. انتظر لحظة وجرّب تاني.';
+    } else if (/TIMEOUT/i.test(rawMsg)) {
+      friendly = 'تأخر رد السيرفر مؤقتاً، ابعت الرسالة تاني لو سمحت.';
     }
     this.lastError = friendly;
     throw new Error(friendly);
