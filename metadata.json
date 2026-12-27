@@ -1,0 +1,6 @@
+{
+  "name": "سدوكيه - بوت واتساب الذكي",
+  "description": "لوحة تحكم وتشغيل بوت واتساب سدوكيه بالذكاء الاصطناعي من Google Gemini، جاهز للاستضافة على SnapDeploy مع نبض إبقاء حي كل 10 دقائق ونظام صلاحيات متقدم.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
